@@ -17,6 +17,10 @@
 | 开发、测试、提交 | [`DEVELOPMENT.md`](DEVELOPMENT.md) | ADR、架构 |
 | 判断文件和数据能否删除 | [`DATA_CONTRACTS.md`](DATA_CONTRACTS.md) | 运维、架构 |
 | Windows 计划任务 | [`SCHEDULER.md`](SCHEDULER.md) | 配置、运维 |
+| TDX 指数分钟线 | [`TDX_INDEX_MINUTE.md`](TDX_INDEX_MINUTE.md) | 调度、数据契约 |
+| TDX 财务历史数据 | [`TDX_FINANCIAL_FACTS.md`](TDX_FINANCIAL_FACTS.md) | ETL、数据契约 |
+| TDX / Eastmoney 历史证券估值快照 | [`TDX_IMPORT.md`](TDX_IMPORT.md) | ETL、数据契约、调度 |
+| D 盘数据资产总览 | [`DATASET_CATALOG.md`](DATASET_CATALOG.md) | 数据目录、来源、质量与生命周期 |
 | 人工账户快照 | [`MANUAL_ACCOUNT_SNAPSHOT_RUNBOOK.md`](MANUAL_ACCOUNT_SNAPSHOT_RUNBOOK.md) | 运维 |
 | 重大边界决策 | [`decisions/`](decisions/) | 架构 |
 | 文档变更 | [`CHANGELOG.md`](CHANGELOG.md) | 评审和交接 |
