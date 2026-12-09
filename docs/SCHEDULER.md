@@ -5,6 +5,12 @@
 > **Source of truth:** Windows Task Scheduler plus task XML/configuration
 > **Reviewed:** 2026-11-17
 
+TDX 数据采集提供五个新增任务及现有股票分钟 K 线任务的注册入口。任务时间、注册预览和恢复方式见 [TDX 基础数据采集](TDX_IMPORT.md)。
+
+TDX 财报归档使用本机调度管理器 `http://127.0.0.1:1000/`，不属于 Windows Task Scheduler 的 XML 任务：`tdx-financial-archive-update` 每个工作日 21:00 检查并固定官方财报归档版本，`tdx-financial-facts-build` 于 21:30 展开财务字段并校验；后者依赖前者成功。具体路径、命令和数据质量限制见 [TDX 财务历史数据](TDX_FINANCIAL_FACTS.md)。
+
+数据资产清单由 `dataset-asset-catalog-refresh` 工作日 23:00 生成到 `D:/tool/dataset/catalog`，不依赖行情导入任务成功，以便失败日仍可登记现有数据状态。总览入口、状态含义和扫描边界见 [数据资产目录](DATASET_CATALOG.md)。
+
 ## 1. 调度边界
 
 Windows 计划任务负责按时间启动数据准备、评分导出或外部项目任务；Hermes `run.py` 负责线上服务生命周期。两者可能共享 `D:/tool/dataset`，因此必须避免并发写同一个产物。

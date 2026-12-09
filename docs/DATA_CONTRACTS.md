@@ -5,6 +5,10 @@
 > **Authoritative sources:** ETL/strategy code and current producer configuration
 > **Reviewed:** 2026-11-17
 
+TDX 源数据分区、观测时间及复权口径见 [TDX 基础数据采集](TDX_IMPORT.md)；财报归档和平铺字段契约见 [TDX 财务历史数据](TDX_FINANCIAL_FACTS.md)。
+
+本机完整数据目录的资产索引、字段说明入口、覆盖范围和质量状态由 [`D:/tool/dataset/catalog/index.html`](D:/tool/dataset/catalog/index.html) 与 [数据资产目录说明](DATASET_CATALOG.md) 提供。资产目录是发现和导航层，底层 manifest/README 与生产脚本仍是字段和质量的事实来源。
+
 本文档说明 Hermes 消费和生成的主要产物。字段细节以实际生产脚本和读取代码为准；新增字段或改名时必须同步更新生产者、消费者和测试。
 
 ## 1. 生命周期分类
@@ -24,11 +28,14 @@
 ```text
 D:/tool/dataset/quant_data
 D:/tool/dataset/index_data
+D:/tool/dataset/source_data/eastmoney/historical_reference
 D:/tool/dataset/stock_pools.json
 D:/tool/dataset/index_pools.json
 ```
 
 `etl/2_*` 负责下载或更新行情，`etl/1_*` 负责股票池。文件日期和股票池版本必须覆盖策略所需交易日。
+
+`source_data/eastmoney/historical_reference/YYYYMMDD.jsonl.gz` 保存按历史交易日期筛选的证券名录、名称、行业、股本、市值和估值字段，字段单位与缺失值含义见同目录 `manifest.json`。`observed_at` 是回刷时实际抓取时间，不能表示这些值当时已可见；严格 point-in-time 回测仍需使用字段对应的实际公告/生效时间，并谨慎处理供应商重述和无停牌状态字段的问题。
 
 ### 策略输入和状态
 
