@@ -8,15 +8,18 @@
 #   & $py $etl --date 20260707 --data-dir D:/tool/dataset/tdx_test
 # Show options: & $py $etl --help
 # Default output: D:/tool/dataset/quant_data, one stock per JSONL line.
-# Selected dates are fetched again with QFQ bars; availability depends on TDX
-# minute history and the date-specific valuation metadata provider.
+# Minute volume is in 100-share lots and amount is in CNY 10,000, matching PIT.
+# Selected dates use raw TDX bars multiplied by local adjustment factors.
+# The target date must exist in each factor file before any output is published.
 # Each date file is replaced only after successful validation. Do not run
 # concurrent jobs for the same date.
-"""Download QFQ one-minute A-share data into Hermes JSONL files."""
+"""Download PIT-adjusted one-minute A-share data into Hermes JSONL files."""
 
 from __future__ import annotations
 
 import argparse
+import csv
+import gzip
 import json
 import math
 import os
@@ -27,15 +30,25 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 
 DEFAULT_DATA_DIR = Path(r"D:\tool\dataset\quant_data")
 DEFAULT_TDX_SRC = Path(r"D:\tool\easy_tdx\src")
+DEFAULT_ADJ_FACTOR_DIR = Path(r"D:\BaiduNetdiskDownload\复权\历史全量复权因子")
+DEFAULT_ADJ_FACTOR_SNAPSHOT_ROOT = Path(r"D:\BaiduNetdiskDownload\复权\复权因子")
+DEFAULT_TUSHARE_CONFIG = Path(r"D:\tool\pycharm_workspace\quant_etl\config\quant_etl.toml")
+DEFAULT_STOCK_INFO = Path(r"D:\tool\dataset\source_data\source_data\stock_base_info.json")
 EASTMONEY_HISTORY_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 EASTMONEY_HISTORY_FIELDS = (
     "SECURITY_CODE,SECUCODE,SECURITY_NAME_ABBR,BOARD_NAME,ORIG_BOARD_CODE,"
@@ -216,6 +229,23 @@ def _load_existing(path: Path) -> dict[str, dict[str, Any]]:
     return existing
 
 
+def _load_sector_lists(path: Path) -> tuple[dict[str, list[str]], str]:
+    if not path.is_file():
+        raise FileNotFoundError(f"local sector snapshot does not exist: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"invalid local sector snapshot: {path}")
+    result: dict[str, list[str]] = {}
+    for code, info in payload.items():
+        if not isinstance(info, dict):
+            continue
+        values = info.get("xt_bk")
+        if isinstance(values, list):
+            result[str(code).upper()] = [value.strip() for value in values if isinstance(value, str) and value.strip()]
+    as_of_date = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y%m%d")
+    return result, as_of_date
+
+
 def _finite(value: Any) -> float:
     try:
         number = float(value)
@@ -224,7 +254,188 @@ def _finite(value: Any) -> float:
     return number if math.isfinite(number) else 0.0
 
 
-def _records_for_date(df: Any, target: str) -> list[list[Any]]:
+def _factor_snapshot_path(snapshot_root: Path, target: str) -> Path:
+    date = datetime.strptime(target, "%Y%m%d")
+    day = date.strftime("%Y-%m-%d")
+    month = date.strftime("%Y-%m")
+    return snapshot_root / date.strftime("%Y") / month / day / f"{day}.csv"
+
+
+def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -> dict[str, float]:
+    """Load the dated local snapshot, fetching and persisting it if absent."""
+    path = _factor_snapshot_path(snapshot_root, target)
+    if not path.exists():
+        if not config_path.is_file():
+            raise FileNotFoundError(f"Tushare configuration does not exist: {config_path}")
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        credentials = config.get("credentials", {})
+        settings = config.get("tasks", {}).get("minute_history", {}).get("features", {})
+        token = credentials.get("tushare_token")
+        endpoint = credentials.get("tushare_url")
+        if not token or not endpoint:
+            raise RuntimeError("Tushare credentials are missing from the local configuration")
+
+        attempts = min(3, max(1, int(settings.get("max_attempts", 3))))
+        timeout = min(30, max(1, int(settings.get("timeout_seconds", 30))))
+        max_bytes = min(128 * 1024 * 1024, max(1024, int(settings.get("max_response_bytes", 64 * 1024 * 1024))))
+        body = json.dumps(
+            {
+                "api_name": "adj_factor",
+                "params": {"trade_date": target},
+                "fields": "",
+                "token": token,
+            }
+        ).encode("utf-8")
+        payload: dict[str, Any] | None = None
+        last_error = ""
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(min(1 + attempt, 5))
+            request = Request(
+                endpoint,
+                data=body,
+                headers={"Content-Type": "application/json", "Accept-Encoding": "gzip"},
+            )
+            try:
+                with urlopen(request, timeout=timeout) as response:
+                    raw = response.read(max_bytes + 1)
+                    if len(raw) > max_bytes:
+                        raise ValueError("Tushare adj_factor response exceeded configured size limit")
+                    if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                        raw = gzip.decompress(raw)
+                    payload = json.loads(raw.decode("utf-8"), parse_float=Decimal)
+                break
+            except (URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
+                last_error = type(exc).__name__ + ": " + str(exc)
+        if payload is None:
+            raise RuntimeError(f"Tushare adj_factor request failed for {target}: {last_error}")
+        try:
+            response_code = int(payload.get("code"))
+        except (TypeError, ValueError):
+            response_code = -1
+        if response_code != 0:
+            raise RuntimeError(f"Tushare adj_factor returned error code {response_code}")
+        data = payload.get("data")
+        required_fields = {"ts_code", "trade_date", "adj_factor"}
+        if not isinstance(data, dict) or not required_fields.issubset(data.get("fields", [])):
+            raise ValueError("Tushare adj_factor response is missing required fields")
+        indexes = {name: data["fields"].index(name) for name in required_fields}
+        factors: dict[str, Decimal] = {}
+        for row in data.get("items") or []:
+            code = row[indexes["ts_code"]]
+            factor_date = row[indexes["trade_date"]]
+            try:
+                factor = Decimal(str(row[indexes["adj_factor"]]))
+            except (InvalidOperation, TypeError, ValueError) as exc:
+                raise ValueError(f"invalid Tushare adjustment factor for {code}") from exc
+            if (
+                not isinstance(code, str)
+                or not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code)
+                or factor_date != target
+                or not factor.is_finite()
+                or factor <= 0
+                or code in factors
+            ):
+                raise ValueError("Tushare adj_factor response contains an invalid or duplicate row")
+            factors[code] = factor
+        if not factors:
+            raise RuntimeError(f"Tushare adj_factor returned no rows for {target}")
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
+                writer = csv.writer(output, lineterminator="\n")
+                writer.writerow(["code", "date", "adj_factor"])
+                for code in sorted(factors):
+                    writer.writerow([code, target, str(factors[code])])
+            os.replace(temp, path)
+        except Exception:
+            temp.unlink(missing_ok=True)
+            raise
+
+    result: dict[str, float] = {}
+    with path.open("r", encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        if reader.fieldnames != ["code", "date", "adj_factor"]:
+            raise ValueError(f"invalid adjustment snapshot schema: {path}")
+        for row in reader:
+            code = str(row.get("code") or "").upper()
+            factor_date = str(row.get("date") or "")
+            try:
+                factor = float(row.get("adj_factor", ""))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid factor in {path}: {code}") from exc
+            if (
+                not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code)
+                or factor_date != target
+                or not math.isfinite(factor)
+                or factor <= 0
+                or code in result
+            ):
+                raise ValueError(f"invalid or duplicate adjustment factor in {path}: {code}")
+            result[code] = factor
+    if not result:
+        raise ValueError(f"empty adjustment factor snapshot: {path}")
+    return result
+
+
+def _adjustment_factors(
+    target: str,
+    roster: dict[str, dict[str, Any]],
+    factor_dir: Path,
+    snapshot: dict[str, float],
+) -> dict[str, tuple[float, float, float, str]]:
+    """Apply the PIT weight: the dated factor divided by the first factor."""
+    factors: dict[str, tuple[float, float, float, str]] = {}
+    errors: list[str] = []
+    for stock, info in roster.items():
+        security_code = str(info.get("code") or "").upper()
+        if not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", security_code):
+            errors.append(f"{stock}: invalid exchange-qualified security code {security_code!r}")
+            continue
+        path = factor_dir / f"{security_code}.csv"
+        if not path.is_file():
+            errors.append(f"{stock}: missing {path.name}")
+            continue
+        anchor_date = ""
+        anchor_factor = 0.0
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as source:
+                reader = csv.DictReader(source)
+                if not {"code", "date", "adj_factor"}.issubset(reader.fieldnames or ()):
+                    raise ValueError("expected code,date,adj_factor columns")
+                row = next(reader, None)
+                if row is None:
+                    raise ValueError("empty historical factor file")
+                if str(row.get("code") or "").upper() != security_code:
+                    raise ValueError("historical factor file code mismatch")
+                anchor_date = str(row.get("date") or "")
+                if not DATE_PATTERN.fullmatch(anchor_date) or anchor_date > target:
+                    raise ValueError(f"invalid historical anchor date {anchor_date!r}")
+                anchor_factor = float(row["adj_factor"])
+                if not math.isfinite(anchor_factor) or anchor_factor <= 0:
+                    raise ValueError(f"invalid historical anchor factor {anchor_factor!r}")
+        except (OSError, UnicodeError, csv.Error, TypeError, ValueError) as exc:
+            errors.append(f"{stock}: {type(exc).__name__}: {exc}")
+            continue
+        target_factor = snapshot.get(security_code)
+        if target_factor is None:
+            errors.append(f"{stock}: no factor in dated snapshot for {target}")
+        else:
+            weight = target_factor / anchor_factor
+            factors[stock] = (target_factor, anchor_factor, weight, anchor_date)
+    if errors:
+        preview = "; ".join(errors[:8])
+        raise RuntimeError(
+            f"adjustment factors are incomplete for {len(errors)}/{len(roster)} stocks; "
+            f"no output will be published. {preview}"
+        )
+    return factors
+
+
+def _records_for_date(df: Any, target: str, price_weight: float) -> list[list[Any]]:
     if df is None or df.empty:
         return []
     rows: list[list[Any]] = []
@@ -236,6 +447,10 @@ def _records_for_date(df: Any, target: str) -> list[list[Any]]:
         open_, high, low, close, volume_shares, amount = map(
             float, (row.open, row.high, row.low, row.close, row.vol, row.amount)
         )
+        open_ *= price_weight
+        high *= price_weight
+        low *= price_weight
+        close *= price_weight
         if (
             not all(map(math.isfinite, (open_, high, low, close, volume_shares, amount)))
             or not (0 < low <= min(open_, close) <= max(open_, close) <= high)
@@ -259,7 +474,7 @@ def _records_for_date(df: Any, target: str) -> list[list[Any]]:
                 round(high, 4),
                 round(low, 4),
                 round(volume_shares / 100),
-                round(amount),
+                round(amount / 10000, 4),
                 round(high - low, 4),
                 round(change_pct, 4),
                 round(change, 4),
@@ -315,7 +530,7 @@ def _fetch_target_day(
             Period.MIN_1,
             start=start,
             count=QUERY_WINDOW,
-            adjust=Adjust.QFQ,
+            adjust=Adjust.NONE,
             bar_time="end",
         )
         if frame is None or frame.empty:
@@ -359,6 +574,7 @@ def _run_date(
     date: str,
     args: argparse.Namespace,
     metadata: dict[str, dict[str, Any]],
+    adjustment_factors: dict[str, tuple[float, float, float, str]],
     calendar: list[str],
     expected_offset: int,
     host: str,
@@ -369,8 +585,10 @@ def _run_date(
     Adjust: Any,
     clients: list[Any],
     clients_lock: threading.Lock,
+    sector_lists: dict[str, list[str]],
+    sector_snapshot_date: str,
 ) -> tuple[Path, int, int]:
-    from easy_tdx.offline.quant_metadata import quant_metadata
+    from easy_tdx.offline.quant_metadata import daily_turnover_pct, quant_metadata
 
     target = args.data_dir / f"hs_quant_base_{date}.json"
     old = _load_existing(target)
@@ -415,7 +633,7 @@ def _run_date(
                 Period,
                 Adjust,
             )
-            return code, _records_for_date(frame, date), None
+            return code, _records_for_date(frame, date, adjustment_factors[code][2]), None
         except Exception as exc:  # noqa: BLE001 - report all failed securities before writing
             return code, [], f"{type(exc).__name__}: {exc}"
 
@@ -454,8 +672,44 @@ def _run_date(
         info_values = info.get("i", PLACEHOLDER_META)
         if info_values == PLACEHOLDER_META and prior.get("i"):
             info_values = prior["i"]
+        daily_meta = quant_metadata(info_values, info.get("name") or prior.get("name", ""))
+        total_mv = daily_meta.get("total_mv")
+        circ_mv = daily_meta.get("circ_mv")
+        if isinstance(total_mv, (float, int)) and total_mv >= 0:
+            daily_meta["total_mv"] = round(total_mv / 100_000_000, 4)
+        if isinstance(circ_mv, (float, int)) and circ_mv >= 0:
+            daily_meta["circ_mv"] = round(circ_mv / 100_000_000, 4)
+        industry_name = daily_meta.get("industry_name")
+        code_with_market = str(info.get("code") or prior.get("code") or code).upper()
+        sector_list = sector_lists.get(code_with_market, [])
+        daily_meta.pop("xt_bk", None)
+        daily_meta["sector_list"] = sector_list or ([industry_name] if industry_name else [])
+        daily_meta["sector_list_source"] = (
+            "local_stock_base_info_snapshot" if sector_list else "eastmoney_industry_fallback"
+        )
+        daily_meta["sector_list_as_of_date"] = sector_snapshot_date if sector_list else date
+        daily_turnover = daily_turnover_pct(bars)
+        if daily_turnover is None and len(bars) == MINUTE_BARS_PER_DAY:
+            total_turnover = sum(row[10] for row in bars)
+            has_volume = any(row[5] > 0 for row in bars)
+            if total_turnover > 0 or not has_volume:
+                daily_turnover = round(total_turnover, 4)
+        daily_meta["turnover_pct"] = daily_turnover
+        adj_factor, anchor_factor, adjustment_weight, anchor_date = adjustment_factors[code]
+        daily_meta.update(
+            {
+                "adj_factor": adj_factor,
+                "adjustment_anchor_factor": anchor_factor,
+                "adjustment_anchor_date": anchor_date,
+                "adjustment_basis": "daily_adj_divided_by_first_adj",
+                "adjustment_weight": round(adjustment_weight, 12),
+                "adjustment_offset": 0,
+                "adjustment_basis_uses_future_actions": False,
+                "front_adjusted": False,
+            }
+        )
         result[code] = {
-            "i": quant_metadata(info_values),
+            "i": daily_meta,
             "d": bars,
             "code": info.get("code", prior.get("code", code)),
             "name": info.get("name", prior.get("name", "")),
@@ -479,16 +733,21 @@ def _run_date(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Download full-universe, QFQ one-minute A-share files from the TDX service."
+        description="Download PIT-adjusted one-minute A-share files from TDX."
     )
     parser.add_argument("--latest", action="store_true", help="refresh the latest completed trading day (default)")
     parser.add_argument("--date", action="append", help="historical date YYYYMMDD; repeat to select multiple days")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    parser.add_argument("--adj-factor-dir", type=Path, default=DEFAULT_ADJ_FACTOR_DIR)
+    parser.add_argument("--adj-factor-snapshot-root", type=Path, default=DEFAULT_ADJ_FACTOR_SNAPSHOT_ROOT)
+    parser.add_argument("--tushare-config", type=Path, default=DEFAULT_TUSHARE_CONFIG)
+    parser.add_argument("--stock-info", type=Path, default=DEFAULT_STOCK_INFO)
     parser.add_argument("--tdx-src", type=Path, default=DEFAULT_TDX_SRC)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--host", help="optional TDX MAC host; default selects the best host")
     parser.add_argument("--port", type=int, help="optional TDX MAC port")
     args = parser.parse_args()
+    sector_lists, sector_snapshot_date = _load_sector_lists(args.stock_info)
     if args.workers < 1:
         parser.error("--workers must be at least 1")
     if args.port is not None and not args.host:
@@ -521,10 +780,59 @@ def main() -> None:
         quotes = _stock_quotes(probe, Category, Market) if dates == [eligible[-1]] and calendar[-1] == dates[0] else {}
     for date in dates:
         metadata_by_date[date] = _metadata_by_date(date)
+    factor_snapshots_by_date = {
+        date: _load_factor_snapshot(date, args.adj_factor_snapshot_root, args.tushare_config)
+        for date in dates
+    }
+    quote_only_without_factor: list[str] = []
     for code, info in quotes.items():
-        metadata_by_date[dates[0]].setdefault(code, info)
+        target = dates[0]
+        if code in metadata_by_date[target]:
+            continue
+        if code in factor_snapshots_by_date[target]:
+            metadata_by_date[target][code] = info
+        else:
+            quote_only_without_factor.append(code)
+    if quote_only_without_factor:
+        with MacClient(host=host, port=port, timeout=20, heartbeat_interval=0) as probe:
+            for code in quote_only_without_factor:
+                info = quotes[code]
+                daily = probe.get_stock_kline(
+                    _market(info, code, Market), code, Period.DAILY, count=10, adjust=Adjust.NONE
+                )
+                has_target_bar = daily is not None and not daily.empty and any(
+                    dt.strftime("%Y%m%d") == dates[0] for dt in daily["datetime"]
+                )
+                if has_target_bar:
+                    raise RuntimeError(
+                        f"{code} has a TDX daily bar on {dates[0]} but no dated adjustment factor"
+                    )
+        print(
+            f"Skipped {len(quote_only_without_factor)} quote-only symbols without a dated "
+            f"metadata/factor/daily bar: {', '.join(sorted(quote_only_without_factor))}",
+            flush=True,
+        )
+    factor_rosters_by_date: dict[str, dict[str, dict[str, Any]]] = {}
+    for date in dates:
+        factor_roster = dict(metadata_by_date[date])
+        existing = _load_existing(args.data_dir / f"hs_quant_base_{date}.json")
+        for code, value in existing.items():
+            factor_roster.setdefault(
+                code,
+                {
+                    "i": value.get("i", PLACEHOLDER_META.copy()),
+                    "name": value.get("name", ""),
+                    "code": value.get("code", code),
+                },
+            )
+        factor_rosters_by_date[date] = factor_roster
+    adjustment_factors_by_date = {}
+    for date in dates:
+        adjustment_factors_by_date[date] = _adjustment_factors(
+            date, factor_rosters_by_date[date], args.adj_factor_dir, factor_snapshots_by_date[date]
+        )
     args.data_dir.mkdir(parents=True, exist_ok=True)
-    print(f"TDX MAC {host}:{port}; QFQ; {len(dates)} trading day(s)", flush=True)
+    print(f"TDX MAC {host}:{port}; raw bars + first-factor PIT adjustment; {len(dates)} trading day(s)", flush=True)
     staged: list[tuple[str, Path, int, int]] = []
     clients: list[Any] = []
     clients_lock = threading.Lock()
@@ -551,6 +859,7 @@ def main() -> None:
                 date,
                 args,
                 metadata_by_date[date],
+                adjustment_factors_by_date[date],
                 calendar,
                 offset,
                 host,
@@ -561,6 +870,8 @@ def main() -> None:
                 Adjust,
                 clients,
                 clients_lock,
+                sector_lists,
+                sector_snapshot_date,
             )
             staged.append((date, temp, stock_count, with_data))
         for date, temp, stock_count, with_data in staged:
