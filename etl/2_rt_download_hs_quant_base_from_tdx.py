@@ -10,7 +10,8 @@
 # Default output: D:/tool/dataset/quant_data, one stock per JSONL line.
 # Minute volume is in 100-share lots and amount is in CNY 10,000, matching PIT.
 # Selected dates use raw TDX bars multiplied by local adjustment factors.
-# The target date must exist in each factor file before any output is published.
+# Every published security must have an exact target-date factor in the snapshot
+# or its history file. Securities without one are logged and omitted, never guessed.
 # Each date file is replaced only after successful validation. Do not run
 # concurrent jobs for the same date.
 """Download PIT-adjusted one-minute A-share data into Hermes JSONL files."""
@@ -206,6 +207,29 @@ def _stock_quotes(client: Any, Category: Any, Market: Any) -> dict[str, dict[str
     return result
 
 
+def _has_daily_activity(daily: Any, target: str) -> bool:
+    if daily is None or daily.empty:
+        return False
+    return any(
+        row.datetime.strftime("%Y%m%d") == target
+        and (_finite(getattr(row, "vol", 0)) > 0
+             or _finite(getattr(row, "amount", 0)) > 0)
+        for row in daily.itertuples(index=False)
+    )
+
+
+def _exclude_missing_factor_codes(
+    roster: dict[str, dict[str, Any]],
+    daily_activity: dict[str, bool],
+) -> tuple[list[str], list[str]]:
+    with_activity: list[str] = []
+    without_activity: list[str] = []
+    for code, has_activity in daily_activity.items():
+        roster.pop(code, None)
+        (with_activity if has_activity else without_activity).append(code)
+    return sorted(with_activity), sorted(without_activity)
+
+
 def _load_existing(path: Path) -> dict[str, dict[str, Any]]:
     existing: dict[str, dict[str, Any]] = {}
     if not path.exists() or path.stat().st_size == 0:
@@ -259,6 +283,31 @@ def _factor_snapshot_path(snapshot_root: Path, target: str) -> Path:
     day = date.strftime("%Y-%m-%d")
     month = date.strftime("%Y-%m")
     return snapshot_root / date.strftime("%Y") / month / day / f"{day}.csv"
+
+
+def _factor_on_date(path: Path, security_code: str, target: str) -> float | None:
+    if not path.is_file():
+        return None
+    with path.open("r", encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        if not {"code", "date", "adj_factor"}.issubset(reader.fieldnames or ()):
+            raise ValueError(f"invalid historical factor schema: {path}")
+        for row in reader:
+            row_code = str(row.get("code") or "").upper()
+            row_date = str(row.get("date") or "")
+            if row_code != security_code or not DATE_PATTERN.fullmatch(row_date):
+                raise ValueError(f"invalid historical factor row: {path}")
+            if row_date > target:
+                break
+            if row_date == target:
+                try:
+                    factor = float(row.get("adj_factor", ""))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid factor on {target}: {path}") from exc
+                if not math.isfinite(factor) or factor <= 0:
+                    raise ValueError(f"invalid factor on {target}: {path}")
+                return factor
+    return None
 
 
 def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -> dict[str, float]:
@@ -355,10 +404,18 @@ def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -
             temp.unlink(missing_ok=True)
             raise
 
+    with path.open("rb") as source:
+        header = source.readline()
+    try:
+        header.decode("utf-8-sig")
+        encoding = "utf-8-sig"
+    except UnicodeDecodeError:
+        encoding = "gbk"
+
     result: dict[str, float] = {}
-    with path.open("r", encoding="utf-8-sig", newline="") as source:
+    with path.open("r", encoding=encoding, newline="") as source:
         reader = csv.DictReader(source)
-        if reader.fieldnames != ["code", "date", "adj_factor"]:
+        if not {"code", "date", "adj_factor"}.issubset(reader.fieldnames or ()):
             raise ValueError(f"invalid adjustment snapshot schema: {path}")
         for row in reader:
             code = str(row.get("code") or "").upper()
@@ -422,10 +479,12 @@ def _adjustment_factors(
             continue
         target_factor = snapshot.get(security_code)
         if target_factor is None:
-            errors.append(f"{stock}: no factor in dated snapshot for {target}")
-        else:
-            weight = target_factor / anchor_factor
-            factors[stock] = (target_factor, anchor_factor, weight, anchor_date)
+            target_factor = _factor_on_date(path, security_code, target)
+        if target_factor is None:
+            errors.append(f"{stock}: no exact factor in dated snapshot or history for {target}")
+            continue
+        weight = target_factor / anchor_factor
+        factors[stock] = (target_factor, anchor_factor, weight, anchor_date)
     if errors:
         preview = "; ".join(errors[:8])
         raise RuntimeError(
@@ -539,6 +598,17 @@ def _fetch_target_day(
             raise RuntimeError(f"TDX returned no minute bars around {target} for {code}")
         returned_dates = sorted({dt.strftime("%Y%m%d") for dt in frame["datetime"]})
         if target in returned_dates:
+            target_rows = frame[frame["datetime"].map(lambda dt: dt.strftime("%Y%m%d") == target)]
+            if len(target_rows) >= MINUTE_BARS_PER_DAY:
+                return frame
+            if not target_rows.empty:
+                minutes = [dt.strftime("%H%M") for dt in target_rows["datetime"]]
+                if minutes[-1] < "1501" and start > 0:
+                    start = max(0, start - max(1, QUERY_WINDOW // 8))
+                    continue
+                if minutes[0] > "0930" and start < upper_bound:
+                    start = min(upper_bound, start + max(1, QUERY_WINDOW // 8))
+                    continue
             return frame
         oldest, newest = returned_dates[0], returned_dates[-1]
         if oldest <= target <= newest:
@@ -587,6 +657,8 @@ def _run_date(
     clients_lock: threading.Lock,
     sector_lists: dict[str, list[str]],
     sector_snapshot_date: str,
+    excluded_codes: set[str],
+    skip_minute_codes: set[str],
 ) -> tuple[Path, int, int]:
     from easy_tdx.offline.quant_metadata import daily_turnover_pct, quant_metadata
 
@@ -594,6 +666,8 @@ def _run_date(
     old = _load_existing(target)
     roster = dict(metadata)
     for code, value in old.items():
+        if code in excluded_codes:
+            continue
         roster.setdefault(code, {
             "i": value.get("i", PLACEHOLDER_META.copy()),
             "name": value.get("name", ""),
@@ -622,6 +696,8 @@ def _run_date(
 
     def fetch(item: tuple[str, dict[str, Any]]) -> tuple[str, list[list[Any]], str | None]:
         code, info = item
+        if code in skip_minute_codes:
+            return code, [], None
         try:
             frame = _fetch_target_day(
                 get_client(),
@@ -668,7 +744,12 @@ def _run_date(
         prior = old.get(code, {})
         bars = fetched[code]
         if not bars and prior.get("d"):
-            raise RuntimeError(f"{date}: no replacement bars for {code}; target file unchanged")
+            prior_bars = prior["d"]
+            zero_activity_placeholder = bool(prior_bars) and all(
+                len(row) >= 7 and row[5] == 0 and row[6] == 0 for row in prior_bars
+            )
+            if not zero_activity_placeholder:
+                raise RuntimeError(f"{date}: no replacement bars for {code}; target file unchanged")
         info_values = info.get("i", PLACEHOLDER_META)
         if info_values == PLACEHOLDER_META and prior.get("i"):
             info_values = prior["i"]
@@ -785,6 +866,7 @@ def main() -> None:
         for date in dates
     }
     quote_only_without_factor: list[str] = []
+    ignored_quote_only_without_factor: list[tuple[str, bool]] = []
     for code, info in quotes.items():
         target = dates[0]
         if code in metadata_by_date[target]:
@@ -800,19 +882,27 @@ def main() -> None:
                 daily = probe.get_stock_kline(
                     _market(info, code, Market), code, Period.DAILY, count=10, adjust=Adjust.NONE
                 )
-                has_target_bar = daily is not None and not daily.empty and any(
-                    dt.strftime("%Y%m%d") == dates[0] for dt in daily["datetime"]
+                ignored_quote_only_without_factor.append(
+                    (code, _has_daily_activity(daily, dates[0]))
                 )
-                if has_target_bar:
-                    raise RuntimeError(
-                        f"{code} has a TDX daily bar on {dates[0]} but no dated adjustment factor"
-                    )
-        print(
-            f"Skipped {len(quote_only_without_factor)} quote-only symbols without a dated "
-            f"metadata/factor/daily bar: {', '.join(sorted(quote_only_without_factor))}",
-            flush=True,
-        )
+        if ignored_quote_only_without_factor:
+            details = [
+                "{}({})".format(
+                    code,
+                    "TDX daily activity present" if has_activity else "no TDX daily activity",
+                )
+                for code, has_activity in sorted(ignored_quote_only_without_factor)
+            ]
+            print(
+                f"{dates[0]}: ignored {len(ignored_quote_only_without_factor)} quote-only "
+                "symbols without a dated adjustment factor: " + ", ".join(details),
+                flush=True,
+            )
     factor_rosters_by_date: dict[str, dict[str, dict[str, Any]]] = {}
+    missing_factor_with_activity: dict[str, list[str]] = {}
+    missing_factor_without_activity: dict[str, list[str]] = {}
+    skipped_factor_codes: dict[str, set[str]] = {}
+    no_trade_minute_codes: dict[str, set[str]] = {}
     for date in dates:
         factor_roster = dict(metadata_by_date[date])
         existing = _load_existing(args.data_dir / f"hs_quant_base_{date}.json")
@@ -825,6 +915,57 @@ def main() -> None:
                     "code": value.get("code", code),
                 },
             )
+        missing_factor_candidates: list[tuple[str, dict[str, Any]]] = []
+        inactive_prior_codes: set[str] = set()
+        for code, info in factor_roster.items():
+            prior_bars = existing.get(code, {}).get("d", [])
+            has_prior_activity = any(
+                len(row) >= 7 and (row[5] > 0 or row[6] > 0) for row in prior_bars
+            )
+            if code in existing and not has_prior_activity:
+                inactive_prior_codes.add(code)
+            security_code = str(info.get("code") or "").upper()
+            if security_code in factor_snapshots_by_date[date]:
+                continue
+            if _factor_on_date(args.adj_factor_dir / f"{security_code}.csv", security_code, date) is not None:
+                continue
+            missing_factor_candidates.append((code, info))
+        missing_factor_codes = {code for code, _ in missing_factor_candidates}
+        skip_minute: set[str] = set()
+        missing_factor_activity_by_code: dict[str, bool] = {}
+        daily_checks = dict(missing_factor_candidates)
+        daily_checks.update(
+            (code, factor_roster[code])
+            for code in inactive_prior_codes
+            if code not in daily_checks and code in factor_roster
+        )
+        if daily_checks:
+            with MacClient(host=host, port=port, timeout=20, heartbeat_interval=0) as probe:
+                for code, info in daily_checks.items():
+                    daily = probe.get_stock_kline(
+                        _market(info, code, Market),
+                        code,
+                        Period.DAILY,
+                        count=10000,
+                        adjust=Adjust.NONE,
+                    )
+                    has_daily_activity = _has_daily_activity(daily, date)
+                    if code in missing_factor_codes:
+                        missing_factor_activity_by_code[code] = has_daily_activity
+                    elif code in inactive_prior_codes and not has_daily_activity:
+                        skip_minute.add(code)
+        active_gaps, inactive_gaps = _exclude_missing_factor_codes(
+            factor_roster, missing_factor_activity_by_code)
+        if active_gaps:
+            missing_factor_with_activity[date] = active_gaps
+        if inactive_gaps:
+            missing_factor_without_activity[date] = inactive_gaps
+        if missing_factor_activity_by_code:
+            skipped_factor_codes[date] = set(missing_factor_activity_by_code)
+        if not factor_roster:
+            raise RuntimeError(f"no securities with exact adjustment factors for {date}")
+        if skip_minute:
+            no_trade_minute_codes[date] = skip_minute
         factor_rosters_by_date[date] = factor_roster
     adjustment_factors_by_date = {}
     for date in dates:
@@ -833,6 +974,20 @@ def main() -> None:
         )
     args.data_dir.mkdir(parents=True, exist_ok=True)
     print(f"TDX MAC {host}:{port}; raw bars + first-factor PIT adjustment; {len(dates)} trading day(s)", flush=True)
+    for date, codes in missing_factor_with_activity.items():
+        print(
+            f"{date}: skipped {len(codes)} securities with TDX daily activity but no exact "
+            f"adjustment factor: {', '.join(sorted(codes))}",
+            flush=True,
+        )
+    for date, codes in missing_factor_without_activity.items():
+        print(
+            f"{date}: skipped {len(codes)} securities without TDX daily activity or an exact "
+            f"adjustment factor: {', '.join(sorted(codes))}",
+            flush=True,
+        )
+    for date, codes in no_trade_minute_codes.items():
+        print(f"{date}: {len(codes)} prior zero-activity placeholders have no TDX daily bar", flush=True)
     staged: list[tuple[str, Path, int, int]] = []
     clients: list[Any] = []
     clients_lock = threading.Lock()
@@ -872,6 +1027,8 @@ def main() -> None:
                 clients_lock,
                 sector_lists,
                 sector_snapshot_date,
+                skipped_factor_codes.get(date, set()),
+                no_trade_minute_codes.get(date, set()),
             )
             staged.append((date, temp, stock_count, with_data))
         for date, temp, stock_count, with_data in staged:
