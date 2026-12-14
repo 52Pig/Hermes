@@ -15,7 +15,7 @@ def main():
      for code,value in obj.items():
       meta=value.get('i')
       if isinstance(meta,list) and len(meta)>=6:
-       value['i']={'name':meta[2],'total_mv':meta[0]*100000000,'circ_mv':meta[1]*100000000,'xt_bk':[meta[3]] if meta[3] else [],'pe_ttm':meta[4],'pb_mrq':meta[5],'schema_version':2,'metadata_source':'tdxquant/eastmoney'}
+       value['i']={'name':value.get('name',''),'industry_name':meta[2],'total_mv':meta[0]*100000000,'circ_mv':meta[1]*100000000,'xt_bk':[meta[3]] if meta[3] else [],'pe_ttm':meta[4],'pb_mrq':meta[5],'schema_version':2,'metadata_source':'tdxquant/eastmoney'}
      tmpf.write(json.dumps(obj,ensure_ascii=False,separators=(',',':'))+'\n')
    os.replace(tmp,path);changed+=1
   finally: tmp.unlink(missing_ok=True)
