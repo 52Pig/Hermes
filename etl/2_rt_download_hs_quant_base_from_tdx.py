@@ -10,8 +10,8 @@
 # Default output: D:/tool/dataset/quant_data, one stock per JSONL line.
 # Minute volume is in 100-share lots and amount is in CNY 10,000, matching PIT.
 # Selected dates use raw TDX bars multiplied by local adjustment factors.
-# Every published security must have an exact target-date factor in the snapshot
-# or its history file. Securities without one are logged and omitted, never guessed.
+# Every published security needs an exact target-date factor. On a proven first
+# trading day, a dated snapshot may initialize a separate local anchor file.
 # Each date file is replaced only after successful validation. Do not run
 # concurrent jobs for the same date.
 """Download PIT-adjusted one-minute A-share data into Hermes JSONL files."""
@@ -47,6 +47,7 @@ except ModuleNotFoundError:
 DEFAULT_DATA_DIR = Path(r"D:\tool\dataset\quant_data")
 DEFAULT_TDX_SRC = Path(r"D:\tool\easy_tdx\src")
 DEFAULT_ADJ_FACTOR_DIR = Path(r"D:\BaiduNetdiskDownload\复权\历史全量复权因子")
+DEFAULT_NEW_LISTING_FACTOR_DIR = DEFAULT_ADJ_FACTOR_DIR / "new_listing_anchors"
 DEFAULT_ADJ_FACTOR_SNAPSHOT_ROOT = Path(r"D:\BaiduNetdiskDownload\复权\复权因子")
 DEFAULT_TUSHARE_CONFIG = Path(r"D:\tool\pycharm_workspace\quant_etl\config\quant_etl.toml")
 DEFAULT_STOCK_INFO = Path(r"D:\tool\dataset\source_data\source_data\stock_base_info.json")
@@ -218,6 +219,57 @@ def _has_daily_activity(daily: Any, target: str) -> bool:
     )
 
 
+def _first_active_date(daily: Any) -> str | None:
+    """Return the first dated TDX daily bar with trading activity."""
+    if daily is None or daily.empty:
+        return None
+    dates = {
+        row.datetime.strftime("%Y%m%d")
+        for row in daily.itertuples(index=False)
+        if _finite(getattr(row, "vol", 0)) > 0
+        or _finite(getattr(row, "amount", 0)) > 0
+    }
+    return min(dates) if dates else None
+
+
+def _bootstrap_factor_file(path: Path, security_code: str, target: str, factor: float) -> None:
+    """Atomically persist a first-trading-day factor for a newly listed security."""
+    if path.exists():
+        return
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError(f"invalid bootstrap factor for {security_code}: {factor!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
+            writer = csv.writer(output, lineterminator="\n")
+            writer.writerow(["code", "date", "adj_factor"])
+            writer.writerow([security_code, target, str(factor)])
+        os.replace(temp, path)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_missing_factor(
+    security_code: str,
+    target: str,
+    factor_path: Path,
+    target_factor: float | None,
+    daily: Any,
+) -> str:
+    """Classify a missing factor without guessing an existing price history."""
+    target_active = _has_daily_activity(daily, target)
+    if target_factor is None or factor_path.is_file():
+        return "active_gap" if target_active else "inactive_gap"
+    first_active_date = _first_active_date(daily)
+    if target_active and first_active_date == target:
+        _bootstrap_factor_file(factor_path, security_code, target, target_factor)
+        return "bootstrapped"
+    return "active_gap" if target_active else "inactive_gap"
+
+
 def _exclude_missing_factor_codes(
     roster: dict[str, dict[str, Any]],
     daily_activity: dict[str, bool],
@@ -308,6 +360,14 @@ def _factor_on_date(path: Path, security_code: str, target: str) -> float | None
                     raise ValueError(f"invalid factor on {target}: {path}")
                 return factor
     return None
+
+
+def _factor_file_path(security_code: str, factor_dir: Path, new_listing_factor_dir: Path) -> Path:
+    """Prefer the full archive, then use the supplemental new-listing anchor."""
+    archived = factor_dir / f"{security_code}.csv"
+    if archived.is_file():
+        return archived
+    return new_listing_factor_dir / f"{security_code}.csv"
 
 
 def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -> dict[str, float]:
@@ -443,6 +503,7 @@ def _adjustment_factors(
     roster: dict[str, dict[str, Any]],
     factor_dir: Path,
     snapshot: dict[str, float],
+    new_listing_factor_dir: Path,
 ) -> dict[str, tuple[float, float, float, str]]:
     """Apply the PIT weight: the dated factor divided by the first factor."""
     factors: dict[str, tuple[float, float, float, str]] = {}
@@ -452,7 +513,7 @@ def _adjustment_factors(
         if not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", security_code):
             errors.append(f"{stock}: invalid exchange-qualified security code {security_code!r}")
             continue
-        path = factor_dir / f"{security_code}.csv"
+        path = _factor_file_path(security_code, factor_dir, new_listing_factor_dir)
         if not path.is_file():
             errors.append(f"{stock}: missing {path.name}")
             continue
@@ -820,6 +881,9 @@ def main() -> None:
     parser.add_argument("--date", action="append", help="historical date YYYYMMDD; repeat to select multiple days")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument("--adj-factor-dir", type=Path, default=DEFAULT_ADJ_FACTOR_DIR)
+    parser.add_argument(
+        "--new-listing-factor-dir", type=Path, default=DEFAULT_NEW_LISTING_FACTOR_DIR
+    )
     parser.add_argument("--adj-factor-snapshot-root", type=Path, default=DEFAULT_ADJ_FACTOR_SNAPSHOT_ROOT)
     parser.add_argument("--tushare-config", type=Path, default=DEFAULT_TUSHARE_CONFIG)
     parser.add_argument("--stock-info", type=Path, default=DEFAULT_STOCK_INFO)
@@ -903,6 +967,7 @@ def main() -> None:
     missing_factor_without_activity: dict[str, list[str]] = {}
     skipped_factor_codes: dict[str, set[str]] = {}
     no_trade_minute_codes: dict[str, set[str]] = {}
+    bootstrapped_factor_codes: dict[str, list[str]] = {}
     for date in dates:
         factor_roster = dict(metadata_by_date[date])
         existing = _load_existing(args.data_dir / f"hs_quant_base_{date}.json")
@@ -925,14 +990,20 @@ def main() -> None:
             if code in existing and not has_prior_activity:
                 inactive_prior_codes.add(code)
             security_code = str(info.get("code") or "").upper()
-            if security_code in factor_snapshots_by_date[date]:
+            factor_path = _factor_file_path(
+                security_code, args.adj_factor_dir, args.new_listing_factor_dir
+            )
+            if security_code in factor_snapshots_by_date[date] and factor_path.is_file():
                 continue
-            if _factor_on_date(args.adj_factor_dir / f"{security_code}.csv", security_code, date) is not None:
+            if (security_code not in factor_snapshots_by_date[date]
+                    and factor_path.is_file()
+                    and _factor_on_date(factor_path, security_code, date) is not None):
                 continue
             missing_factor_candidates.append((code, info))
         missing_factor_codes = {code for code, _ in missing_factor_candidates}
         skip_minute: set[str] = set()
         missing_factor_activity_by_code: dict[str, bool] = {}
+        bootstrap_codes: set[str] = set()
         daily_checks = dict(missing_factor_candidates)
         daily_checks.update(
             (code, factor_roster[code])
@@ -951,9 +1022,25 @@ def main() -> None:
                     )
                     has_daily_activity = _has_daily_activity(daily, date)
                     if code in missing_factor_codes:
-                        missing_factor_activity_by_code[code] = has_daily_activity
+                        security_code = str(info.get("code") or "").upper()
+                        target_factor = factor_snapshots_by_date[date].get(security_code)
+                        resolution = _resolve_missing_factor(
+                            security_code,
+                            date,
+                            _factor_file_path(
+                                security_code, args.adj_factor_dir, args.new_listing_factor_dir
+                            ),
+                            target_factor,
+                            daily,
+                        )
+                        if resolution == "bootstrapped":
+                            bootstrap_codes.add(code)
+                        else:
+                            missing_factor_activity_by_code[code] = has_daily_activity
                     elif code in inactive_prior_codes and not has_daily_activity:
                         skip_minute.add(code)
+        if bootstrap_codes:
+            bootstrapped_factor_codes[date] = sorted(bootstrap_codes)
         active_gaps, inactive_gaps = _exclude_missing_factor_codes(
             factor_roster, missing_factor_activity_by_code)
         if active_gaps:
@@ -970,7 +1057,11 @@ def main() -> None:
     adjustment_factors_by_date = {}
     for date in dates:
         adjustment_factors_by_date[date] = _adjustment_factors(
-            date, factor_rosters_by_date[date], args.adj_factor_dir, factor_snapshots_by_date[date]
+            date,
+            factor_rosters_by_date[date],
+            args.adj_factor_dir,
+            factor_snapshots_by_date[date],
+            args.new_listing_factor_dir,
         )
     args.data_dir.mkdir(parents=True, exist_ok=True)
     print(f"TDX MAC {host}:{port}; raw bars + first-factor PIT adjustment; {len(dates)} trading day(s)", flush=True)
@@ -988,6 +1079,12 @@ def main() -> None:
         )
     for date, codes in no_trade_minute_codes.items():
         print(f"{date}: {len(codes)} prior zero-activity placeholders have no TDX daily bar", flush=True)
+    for date, codes in bootstrapped_factor_codes.items():
+        print(
+            f"{date}: bootstrapped first-trading-day adjustment factors for newly listed securities: "
+            + ", ".join(codes),
+            flush=True,
+        )
     staged: list[tuple[str, Path, int, int]] = []
     clients: list[Any] = []
     clients_lock = threading.Lock()

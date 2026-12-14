@@ -1,4 +1,6 @@
 import importlib.util
+import csv
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -66,6 +68,77 @@ class DailyActivityTests(unittest.TestCase):
         self.assertEqual(active, ["600000"])
         self.assertEqual(inactive, ["301639"])
         self.assertEqual(roster, {"000001": {"name": "平安银行"}})
+
+    def test_first_active_date_uses_only_nonzero_daily_rows(self):
+        daily = DailyRows([
+            daily_row("20261210"),
+            daily_row("20261211", volume=100),
+            daily_row("20261212", amount=200),
+        ])
+        self.assertEqual(PIPELINE._first_active_date(daily), "20261211")
+
+    def test_new_listing_bootstraps_only_on_its_first_active_day(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory)
+            anchor_dir = archive / "new_listing_anchors"
+            path = anchor_dir / "920113.BJ.csv"
+            daily = DailyRows([daily_row("20261211", volume=100, amount=1000)])
+            resolution = PIPELINE._resolve_missing_factor(
+                "920113.BJ", "20261211", path, 1.0, daily
+            )
+            self.assertEqual(resolution, "bootstrapped")
+            with path.open(newline="", encoding="utf-8") as source:
+                self.assertEqual(list(csv.DictReader(source)), [
+                    {"code": "920113.BJ", "date": "20261211", "adj_factor": "1.0"}
+                ])
+            self.assertEqual(
+                PIPELINE._adjustment_factors(
+                    "20261211",
+                    {"920113": {"code": "920113.BJ"}},
+                    archive,
+                    {"920113.BJ": 1.0},
+                    anchor_dir,
+                )["920113"],
+                (1.0, 1.0, 1.0, "20261211"),
+            )
+            self.assertFalse((archive / "920113.BJ.csv").exists())
+
+    def test_existing_full_history_factor_file_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory)
+            anchor_dir = archive / "new_listing_anchors"
+            anchor_dir.mkdir()
+            archive_file = archive / "920113.BJ.csv"
+            anchor_file = anchor_dir / "920113.BJ.csv"
+            archive_file.touch()
+            anchor_file.touch()
+            self.assertEqual(
+                PIPELINE._factor_file_path("920113.BJ", archive, anchor_dir),
+                archive_file,
+            )
+
+    def test_previously_active_missing_factor_is_skipped_without_guessing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "920113.BJ.csv"
+            daily = DailyRows([
+                daily_row("20261210", volume=100, amount=1000),
+                daily_row("20261211", volume=200, amount=2000),
+            ])
+            resolution = PIPELINE._resolve_missing_factor(
+                "920113.BJ", "20261211", path, 1.0, daily
+            )
+            self.assertEqual(resolution, "active_gap")
+            self.assertFalse(path.exists())
+
+    def test_missing_snapshot_factor_does_not_create_a_guessed_anchor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "920113.BJ.csv"
+            daily = DailyRows([daily_row("20261211", volume=100, amount=1000)])
+            resolution = PIPELINE._resolve_missing_factor(
+                "920113.BJ", "20261211", path, None, daily
+            )
+            self.assertEqual(resolution, "active_gap")
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":
