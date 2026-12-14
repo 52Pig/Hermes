@@ -34,3 +34,9 @@
 ```
 
 涉及订单放行、账户连接、数据迁移、训练/推理/执行边界或外部项目接口时，应新增 ADR，并链接到受影响的架构/运维文档。
+
+## 已采纳
+
+- [0001 Hermes 与 Hephaestus-Forge 边界](0001-hermes-hephaestus-boundary.md)
+- [0002 订单放行与故障关闭](0002-fail-closed-order-gate.md)
+- [0003 新上市证券首日复权因子锚点](0003-new-listing-adjustment-factor-bootstrap.md)
