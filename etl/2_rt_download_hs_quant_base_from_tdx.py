@@ -183,10 +183,22 @@ def _completed_date_cutoff() -> str:
 
 
 def _calendar(client: Any, Market: Any, Period: Any, historical: bool) -> list[str]:
-    daily = client.get_stock_kline(Market.SH, "000001", Period.DAILY, count=10000 if historical else 20)
-    if daily is None or daily.empty:
-        raise RuntimeError("TDX returned no daily index history")
-    return sorted({dt.strftime("%Y%m%d") for dt in daily["datetime"]})
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            daily = client.get_stock_kline(
+                Market.SH, "000001", Period.DAILY, count=10000 if historical else 20
+            )
+            if daily is not None and not daily.empty:
+                return sorted({dt.strftime("%Y%m%d") for dt in daily["datetime"]})
+            last_error = RuntimeError("TDX returned an empty daily index response")
+        except Exception as exc:  # noqa: BLE001 - retry transient TDX read failures
+            last_error = exc
+        if attempt < 2:
+            time.sleep(2)
+    raise RuntimeError(
+        f"TDX returned no daily index history after 3 attempts: {last_error}"
+    ) from last_error
 
 
 def _stock_quotes(client: Any, Category: Any, Market: Any) -> dict[str, dict[str, Any]]:
@@ -423,7 +435,12 @@ def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -
         except (TypeError, ValueError):
             response_code = -1
         if response_code != 0:
-            raise RuntimeError(f"Tushare adj_factor returned error code {response_code}")
+            message = str(payload.get("msg") or "")
+            if "[notice_confirmation_required]" in message:
+                detail = "Tushare proxy requires account notice confirmation"
+            else:
+                detail = "Tushare returned a non-success response"
+            raise RuntimeError(f"{detail} (error code {response_code})")
         data = payload.get("data")
         required_fields = {"ts_code", "trade_date", "adj_factor"}
         if not isinstance(data, dict) or not required_fields.issubset(data.get("fields", [])):
@@ -1110,7 +1127,7 @@ def main() -> None:
             temp, stock_count, with_data = _run_date(
                 date,
                 args,
-                metadata_by_date[date],
+                factor_rosters_by_date[date],
                 adjustment_factors_by_date[date],
                 calendar,
                 offset,
