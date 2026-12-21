@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 SCRIPT = (
@@ -25,6 +26,11 @@ class DailyRows:
     def itertuples(self, index=False):
         return iter(self.rows)
 
+    def __getitem__(self, key):
+        if key == "datetime":
+            return [row.datetime for row in self.rows]
+        raise KeyError(key)
+
 
 def daily_row(day, volume=0, amount=0):
     return SimpleNamespace(
@@ -35,6 +41,35 @@ def daily_row(day, volume=0, amount=0):
 
 
 class DailyActivityTests(unittest.TestCase):
+    def test_calendar_retries_a_transient_empty_response(self):
+        client = Mock()
+        client.get_stock_kline.side_effect = [
+            DailyRows([]),
+            DailyRows([daily_row("20261221")]),
+        ]
+
+        with patch.object(PIPELINE.time, "sleep") as sleep:
+            dates = PIPELINE._calendar(
+                client, SimpleNamespace(SH=1), SimpleNamespace(DAILY=1), False
+            )
+
+        self.assertEqual(dates, ["20261221"])
+        self.assertEqual(client.get_stock_kline.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_calendar_stops_after_bounded_empty_responses(self):
+        client = Mock()
+        client.get_stock_kline.return_value = DailyRows([])
+
+        with patch.object(PIPELINE.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
+                PIPELINE._calendar(
+                    client, SimpleNamespace(SH=1), SimpleNamespace(DAILY=1), False
+                )
+
+        self.assertEqual(client.get_stock_kline.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
     def test_missing_or_empty_daily_response_is_inactive(self):
         self.assertFalse(PIPELINE._has_daily_activity(None, "20261210"))
         self.assertFalse(PIPELINE._has_daily_activity(DailyRows([]), "20261210"))
