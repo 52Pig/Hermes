@@ -35,7 +35,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 try:
@@ -349,6 +349,40 @@ def _factor_snapshot_path(snapshot_root: Path, target: str) -> Path:
     return snapshot_root / date.strftime("%Y") / month / day / f"{day}.csv"
 
 
+def _confirm_tushare_notice(endpoint: str, token: str) -> bool:
+    """Acknowledge one required proxy notice, with no credential in logs."""
+    parts = urlsplit(endpoint)
+    if parts.scheme not in {"http", "https"} or parts.netloc.lower() != "tl.kaixin8.top":
+        return False
+    base = "https://tl.kaixin8.top"
+    headers = {"Accept": "application/json"}
+    try:
+        request = Request(f"{base}/account/notice/status", headers=headers)
+        request.add_unredirected_header("X-API-Key", token)
+        with urlopen(request, timeout=15) as response:
+            status = json.loads(response.read(64 * 1024).decode("utf-8"))
+        if not status.get("required") or not status.get("challenge") or not status.get("version"):
+            return False
+        body = json.dumps(
+            {
+                "challenge": status["challenge"],
+                "version": status["version"],
+                "acknowledged": True,
+            }
+        ).encode("utf-8")
+        request = Request(
+            f"{base}/account/notice/confirm",
+            data=body,
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        request.add_unredirected_header("X-API-Key", token)
+        with urlopen(request, timeout=15) as response:
+            confirmed = json.loads(response.read(64 * 1024).decode("utf-8"))
+        return bool(confirmed.get("valid_until"))
+    except (URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
 def _factor_on_date(path: Path, security_code: str, target: str) -> float | None:
     if not path.is_file():
         return None
@@ -407,24 +441,28 @@ def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -
                 "token": token,
             }
         ).encode("utf-8")
-        payload: dict[str, Any] | None = None
-        last_error = ""
-        for attempt in range(attempts):
-            if attempt:
-                time.sleep(min(1 + attempt, 5))
+
+        def request_payload() -> dict[str, Any]:
             request = Request(
                 endpoint,
                 data=body,
                 headers={"Content-Type": "application/json", "Accept-Encoding": "gzip"},
             )
+            with urlopen(request, timeout=timeout) as response:
+                raw = response.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError("Tushare adj_factor response exceeded configured size limit")
+                if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                return json.loads(raw.decode("utf-8"), parse_float=Decimal)
+
+        payload: dict[str, Any] | None = None
+        last_error = ""
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(min(1 + attempt, 5))
             try:
-                with urlopen(request, timeout=timeout) as response:
-                    raw = response.read(max_bytes + 1)
-                    if len(raw) > max_bytes:
-                        raise ValueError("Tushare adj_factor response exceeded configured size limit")
-                    if response.headers.get("Content-Encoding", "").lower() == "gzip":
-                        raw = gzip.decompress(raw)
-                    payload = json.loads(raw.decode("utf-8"), parse_float=Decimal)
+                payload = request_payload()
                 break
             except (URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
                 last_error = type(exc).__name__ + ": " + str(exc)
@@ -434,12 +472,20 @@ def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -
             response_code = int(payload.get("code"))
         except (TypeError, ValueError):
             response_code = -1
+        notice_required = "[notice_confirmation_required]" in str(payload.get("msg") or "")
+        if response_code == 409 and notice_required and _confirm_tushare_notice(endpoint, token):
+            try:
+                payload = request_payload()
+                response_code = int(payload.get("code"))
+            except (OSError, TypeError, ValueError) as exc:
+                raise RuntimeError("Tushare adj_factor request failed after notice confirmation") from exc
+            notice_required = "[notice_confirmation_required]" in str(payload.get("msg") or "")
         if response_code != 0:
-            message = str(payload.get("msg") or "")
-            if "[notice_confirmation_required]" in message:
-                detail = "Tushare proxy requires account notice confirmation"
-            else:
-                detail = "Tushare returned a non-success response"
+            detail = (
+                "Tushare proxy requires account notice confirmation"
+                if notice_required
+                else "Tushare returned a non-success response"
+            )
             raise RuntimeError(f"{detail} (error code {response_code})")
         data = payload.get("data")
         required_fields = {"ts_code", "trade_date", "adj_factor"}

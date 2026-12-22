@@ -70,6 +70,29 @@ class DailyActivityTests(unittest.TestCase):
         self.assertEqual(client.get_stock_kline.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
 
+    def test_notice_confirmation_is_bounded_and_uses_proxy_host(self):
+        with patch.object(PIPELINE, "urlopen") as urlopen:
+            class Response:
+                def __init__(self, body):
+                    self.body = body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, _):
+                    return self.body
+
+            status = Response(b'{"required":true,"challenge":"c","version":"v"}')
+            confirmed = Response(b'{"valid_until":"2026-12-23T00:00:00+08:00"}')
+            urlopen.side_effect = [status, confirmed]
+            with patch.object(PIPELINE, "Request") as request:
+                self.assertTrue(PIPELINE._confirm_tushare_notice("http://tl.kaixin8.top/api", "secret"))
+                self.assertEqual(request.call_args_list[0].args[0], "https://tl.kaixin8.top/account/notice/status")
+                self.assertEqual(request.call_args_list[1].args[0], "https://tl.kaixin8.top/account/notice/confirm")
+
     def test_missing_or_empty_daily_response_is_inactive(self):
         self.assertFalse(PIPELINE._has_daily_activity(None, "20261210"))
         self.assertFalse(PIPELINE._has_daily_activity(DailyRows([]), "20261210"))
