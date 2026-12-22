@@ -89,9 +89,9 @@ class DailyActivityTests(unittest.TestCase):
             confirmed = Response(b'{"valid_until":"2026-12-23T00:00:00+08:00"}')
             urlopen.side_effect = [status, confirmed]
             with patch.object(PIPELINE, "Request") as request:
-                self.assertTrue(PIPELINE._confirm_tushare_notice("http://proxy.test/api", "secret"))
-                self.assertEqual(request.call_args_list[0].args[0], "http://proxy.test/account/notice/status")
-                self.assertEqual(request.call_args_list[1].args[0], "http://proxy.test/account/notice/confirm")
+                self.assertTrue(PIPELINE._confirm_tushare_notice("http://tl.kaixin8.top/api", "secret"))
+                self.assertEqual(request.call_args_list[0].args[0], "https://tl.kaixin8.top/account/notice/status")
+                self.assertEqual(request.call_args_list[1].args[0], "https://tl.kaixin8.top/account/notice/confirm")
 
     def test_missing_or_empty_daily_response_is_inactive(self):
         self.assertFalse(PIPELINE._has_daily_activity(None, "20261210"))

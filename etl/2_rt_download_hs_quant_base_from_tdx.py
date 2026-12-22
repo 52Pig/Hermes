@@ -352,12 +352,13 @@ def _factor_snapshot_path(snapshot_root: Path, target: str) -> Path:
 def _confirm_tushare_notice(endpoint: str, token: str) -> bool:
     """Acknowledge one required proxy notice, with no credential in logs."""
     parts = urlsplit(endpoint)
-    if not parts.scheme or not parts.netloc:
+    if parts.scheme not in {"http", "https"} or parts.netloc.lower() != "tl.kaixin8.top":
         return False
-    base = f"{parts.scheme}://{parts.netloc}"
-    headers = {"X-API-Key": token, "Accept": "application/json"}
+    base = "https://tl.kaixin8.top"
+    headers = {"Accept": "application/json"}
     try:
         request = Request(f"{base}/account/notice/status", headers=headers)
+        request.add_unredirected_header("X-API-Key", token)
         with urlopen(request, timeout=15) as response:
             status = json.loads(response.read(64 * 1024).decode("utf-8"))
         if not status.get("required") or not status.get("challenge") or not status.get("version"):
@@ -374,6 +375,7 @@ def _confirm_tushare_notice(endpoint: str, token: str) -> bool:
             data=body,
             headers={**headers, "Content-Type": "application/json"},
         )
+        request.add_unredirected_header("X-API-Key", token)
         with urlopen(request, timeout=15) as response:
             confirmed = json.loads(response.read(64 * 1024).decode("utf-8"))
         return bool(confirmed.get("valid_until"))
@@ -456,7 +458,6 @@ def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -
 
         payload: dict[str, Any] | None = None
         last_error = ""
-        notice_confirmed = False
         for attempt in range(attempts):
             if attempt:
                 time.sleep(min(1 + attempt, 5))
@@ -471,30 +472,21 @@ def _load_factor_snapshot(target: str, snapshot_root: Path, config_path: Path) -
             response_code = int(payload.get("code"))
         except (TypeError, ValueError):
             response_code = -1
+        notice_required = "[notice_confirmation_required]" in str(payload.get("msg") or "")
+        if response_code == 409 and notice_required and _confirm_tushare_notice(endpoint, token):
+            try:
+                payload = request_payload()
+                response_code = int(payload.get("code"))
+            except (OSError, TypeError, ValueError) as exc:
+                raise RuntimeError("Tushare adj_factor request failed after notice confirmation") from exc
+            notice_required = "[notice_confirmation_required]" in str(payload.get("msg") or "")
         if response_code != 0:
-            message = str(payload.get("msg") or "")
-            if "[notice_confirmation_required]" in message:
-                if not notice_confirmed and _confirm_tushare_notice(endpoint, token):
-                    notice_confirmed = True
-                    try:
-                        payload = request_payload()
-                        response_code = int(payload.get("code"))
-                    except (URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
-                        raise RuntimeError(
-                            "Tushare adj_factor request failed after notice confirmation"
-                        ) from exc
-                    if response_code == 0:
-                        message = ""
-                    else:
-                        message = str(payload.get("msg") or "")
-                if response_code == 0:
-                    pass
-                elif "[notice_confirmation_required]" in message:
-                    detail = "Tushare proxy notice confirmation failed or remains required"
-                    raise RuntimeError(f"{detail} (error code {response_code})")
-                else:
-                    detail = "Tushare returned a non-success response"
-                    raise RuntimeError(f"{detail} (error code {response_code})")
+            detail = (
+                "Tushare proxy requires account notice confirmation"
+                if notice_required
+                else "Tushare returned a non-success response"
+            )
+            raise RuntimeError(f"{detail} (error code {response_code})")
         data = payload.get("data")
         required_fields = {"ts_code", "trade_date", "adj_factor"}
         if not isinstance(data, dict) or not required_fields.issubset(data.get("fields", [])):
