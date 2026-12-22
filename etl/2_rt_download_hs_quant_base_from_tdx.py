@@ -50,6 +50,7 @@ DEFAULT_ADJ_FACTOR_DIR = Path(r"D:\BaiduNetdiskDownload\复权\历史全量复�
 DEFAULT_NEW_LISTING_FACTOR_DIR = DEFAULT_ADJ_FACTOR_DIR / "new_listing_anchors"
 DEFAULT_ADJ_FACTOR_SNAPSHOT_ROOT = Path(r"D:\BaiduNetdiskDownload\复权\复权因子")
 DEFAULT_TUSHARE_CONFIG = Path(r"D:\tool\pycharm_workspace\quant_etl\config\quant_etl.toml")
+DEFAULT_CFQUANT_ROOT = Path(r"D:\tool\pycharm_workspace\cfquant")
 DEFAULT_STOCK_INFO = Path(r"D:\tool\dataset\source_data\source_data\stock_base_info.json")
 EASTMONEY_HISTORY_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 EASTMONEY_HISTORY_FIELDS = (
@@ -406,6 +407,100 @@ def _factor_on_date(path: Path, security_code: str, target: str) -> float | None
                     raise ValueError(f"invalid factor on {target}: {path}")
                 return factor
     return None
+
+
+def _last_factor_on_or_before(path: Path, security_code: str, target: str) -> tuple[str, float] | None:
+    if not path.is_file():
+        return None
+    latest: tuple[str, float] | None = None
+    with path.open("r", encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        if not {"code", "date", "adj_factor"}.issubset(reader.fieldnames or ()):
+            raise ValueError(f"invalid historical factor schema: {path}")
+        for row in reader:
+            row_code = str(row.get("code") or "").upper()
+            row_date = str(row.get("date") or "")
+            if row_code != security_code or not DATE_PATTERN.fullmatch(row_date):
+                raise ValueError(f"invalid historical factor row: {path}")
+            if row_date > target:
+                break
+            try:
+                factor = float(row.get("adj_factor", ""))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid factor on {row_date}: {path}") from exc
+            if not math.isfinite(factor) or factor <= 0:
+                raise ValueError(f"invalid factor on {row_date}: {path}")
+            latest = (row_date, factor)
+    return latest
+
+
+def _write_factor_snapshot(path: Path, factors: dict[str, float], target: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
+            writer = csv.writer(output, lineterminator="\n")
+            writer.writerow(["code", "date", "adj_factor"])
+            for code in sorted(factors):
+                writer.writerow([code, target, format(factors[code], ".10g")])
+        os.replace(temp, path)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _load_qmt_factor_snapshot(
+    target: str,
+    roster: dict[str, dict[str, Any]],
+    factor_dir: Path,
+    new_listing_factor_dir: Path,
+    snapshot_path: Path,
+    cfquant_root: Path,
+) -> dict[str, float]:
+    """Rebuild relative factors from QMT dividend events and a local anchor."""
+    if not cfquant_root.is_dir():
+        raise FileNotFoundError(f"cfquant root does not exist: {cfquant_root}")
+    sys.path.insert(0, str(cfquant_root))
+    from cfquant import xtdata
+    from cfquant.client import close_client
+
+    xtdata.configure(transport="center", host="127.0.0.1", port=2049, token="cfquant", timeout=20)
+    factors: dict[str, float] = {}
+    try:
+        items = sorted(roster.items())
+        for index, (stock, info) in enumerate(items, 1):
+            security_code = str(info.get("code") or "").upper()
+            path = _factor_file_path(security_code, factor_dir, new_listing_factor_dir)
+            anchor = _last_factor_on_or_before(path, security_code, target)
+            if anchor is None:
+                continue
+            anchor_date, anchor_factor = anchor
+            events = xtdata.get_divid_factors(security_code)
+            cumulative_anchor = 1.0
+            cumulative_target = 1.0
+            if events is not None and not events.empty:
+                for event_date, row in events.iterrows():
+                    event_date = str(event_date)
+                    dr = float(row["dr"])
+                    if not math.isfinite(dr) or dr <= 0:
+                        raise ValueError(f"invalid QMT dr for {security_code} on {event_date}")
+                    if event_date <= anchor_date:
+                        cumulative_anchor *= dr
+                    if event_date <= target:
+                        cumulative_target *= dr
+            if cumulative_anchor <= 0:
+                raise ValueError(f"invalid QMT cumulative dr for {security_code}")
+            factors[security_code] = anchor_factor * cumulative_target / cumulative_anchor
+            if index % 250 == 0 or index == len(items):
+                print(f"{target}: QMT factor fallback {index}/{len(items)}", flush=True)
+    finally:
+        close_client()
+    if not factors:
+        raise RuntimeError(f"QMT returned no factors with local anchors for {target}")
+    _write_factor_snapshot(snapshot_path, factors, target)
+    print(f"{target}: wrote QMT-derived adjustment snapshot for {len(factors)} securities", flush=True)
+    return factors
 
 
 def _factor_file_path(security_code: str, factor_dir: Path, new_listing_factor_dir: Path) -> Path:
@@ -949,6 +1044,7 @@ def main() -> None:
     )
     parser.add_argument("--adj-factor-snapshot-root", type=Path, default=DEFAULT_ADJ_FACTOR_SNAPSHOT_ROOT)
     parser.add_argument("--tushare-config", type=Path, default=DEFAULT_TUSHARE_CONFIG)
+    parser.add_argument("--cfquant-root", type=Path, default=DEFAULT_CFQUANT_ROOT)
     parser.add_argument("--stock-info", type=Path, default=DEFAULT_STOCK_INFO)
     parser.add_argument("--tdx-src", type=Path, default=DEFAULT_TDX_SRC)
     parser.add_argument("--workers", type=int, default=8)
@@ -988,10 +1084,23 @@ def main() -> None:
         quotes = _stock_quotes(probe, Category, Market) if dates == [eligible[-1]] and calendar[-1] == dates[0] else {}
     for date in dates:
         metadata_by_date[date] = _metadata_by_date(date)
-    factor_snapshots_by_date = {
-        date: _load_factor_snapshot(date, args.adj_factor_snapshot_root, args.tushare_config)
-        for date in dates
-    }
+    factor_snapshots_by_date: dict[str, dict[str, float]] = {}
+    for date in dates:
+        snapshot_path = _factor_snapshot_path(args.adj_factor_snapshot_root, date)
+        try:
+            factor_snapshots_by_date[date] = _load_factor_snapshot(
+                date, args.adj_factor_snapshot_root, args.tushare_config
+            )
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"{date}: Tushare factor snapshot unavailable, trying MiniQMT: {exc}", flush=True)
+            factor_snapshots_by_date[date] = _load_qmt_factor_snapshot(
+                date,
+                metadata_by_date[date],
+                args.adj_factor_dir,
+                args.new_listing_factor_dir,
+                snapshot_path,
+                args.cfquant_root,
+            )
     quote_only_without_factor: list[str] = []
     ignored_quote_only_without_factor: list[tuple[str, bool]] = []
     for code, info in quotes.items():

@@ -41,6 +41,28 @@ def daily_row(day, volume=0, amount=0):
 
 
 class DailyActivityTests(unittest.TestCase):
+    def test_last_factor_on_or_before_uses_latest_valid_anchor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "000001.SZ.csv"
+            path.write_text(
+                "code,date,adj_factor\n"
+                "000001.SZ,20261130,140.0\n"
+                "000001.SZ,20261221,142.0\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                PIPELINE._last_factor_on_or_before(path, "000001.SZ", "20261222"),
+                ("20261221", 142.0),
+            )
+
+    def test_write_factor_snapshot_is_atomic_and_schema_compatible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "20261222.csv"
+            PIPELINE._write_factor_snapshot(path, {"000001.SZ": 142.0699}, "20261222")
+            with path.open(encoding="utf-8", newline="") as source:
+                self.assertEqual(list(csv.DictReader(source)), [
+                    {"code": "000001.SZ", "date": "20261222", "adj_factor": "142.0699"}
+                ])
     def test_calendar_retries_a_transient_empty_response(self):
         client = Mock()
         client.get_stock_kline.side_effect = [

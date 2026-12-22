@@ -2,6 +2,8 @@
 
 股票分钟生产任务由本机任务调度管理器中的 `easy-tdx-minute-after-close` 在工作日北京时间 16:30 触发，命令为 `2_rt_download_hs_quant_base_from_tdx.py --latest`，工作目录为 Hermes `etl`，输出至 `D:/tool/dataset/quant_data`。使用 easy_tdx 的 Python 环境。`register_tdx_import_tasks.ps1` 是可选的 Windows 任务计划程序注册脚本，不是生产任务调度记录的来源。
 
+分钟任务获取当天复权快照时先读取本地文件并请求 Tushare。若当天快照缺失或 Tushare 暂时不可用，脚本会通过本机 CFQuant/MiniQMT 的 `xtdata.get_divid_factors` 读取公司行为 `dr`，用历史全量复权因子中最后一个已知因子作锚点，按 `anchor_factor × cumulative_dr(target) / cumulative_dr(anchor)` 重建当天因子并原子落盘。MiniQMT 返回的是事件比例，不是绝对 `adj_factor`，所以不能单独作为绝对因子使用。没有历史锚点的证券仍按首个有成交日规则处理，不用估算值。
+
 | 任务 | 时间 | 数据 |
 |---|---|---|
 | stock-minute | 工作日 16:30 | 调用已有脚本，更新 A 股分钟 K 线 |
