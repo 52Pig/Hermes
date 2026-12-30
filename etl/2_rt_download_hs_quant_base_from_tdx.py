@@ -479,16 +479,29 @@ def _load_qmt_factor_snapshot(
             events = xtdata.get_divid_factors(security_code)
             cumulative_anchor = 1.0
             cumulative_target = 1.0
+            invalid_event: str | None = None
             if events is not None and not events.empty:
                 for event_date, row in events.iterrows():
                     event_date = str(event_date)
-                    dr = float(row["dr"])
+                    try:
+                        dr = float(row["dr"])
+                    except (TypeError, ValueError):
+                        invalid_event = event_date
+                        break
                     if not math.isfinite(dr) or dr <= 0:
-                        raise ValueError(f"invalid QMT dr for {security_code} on {event_date}")
+                        invalid_event = event_date
+                        break
                     if event_date <= anchor_date:
                         cumulative_anchor *= dr
                     if event_date <= target:
                         cumulative_target *= dr
+            if invalid_event is not None:
+                print(
+                    f"{target}: skipped {security_code} in QMT factor fallback; "
+                    f"invalid dr on {invalid_event}",
+                    flush=True,
+                )
+                continue
             if cumulative_anchor <= 0:
                 raise ValueError(f"invalid QMT cumulative dr for {security_code}")
             factors[security_code] = anchor_factor * cumulative_target / cumulative_anchor

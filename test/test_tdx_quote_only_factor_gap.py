@@ -63,6 +63,7 @@ class DailyActivityTests(unittest.TestCase):
                 self.assertEqual(list(csv.DictReader(source)), [
                     {"code": "000001.SZ", "date": "20261222", "adj_factor": "142.0699"}
                 ])
+
     def test_calendar_retries_a_transient_empty_response(self):
         client = Mock()
         client.get_stock_kline.side_effect = [
